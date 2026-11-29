@@ -1,0 +1,7 @@
+.pio/
+.venv/
+__pycache__/
+*.pem
+.env
+Smart-Patient-monitor/mobile/build/
+Smart-Patient-monitor/mobile/.dart_tool/
