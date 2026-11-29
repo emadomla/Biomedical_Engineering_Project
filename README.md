@@ -57,6 +57,18 @@ cd Biomedical_Engineering_Project
 
 ### Step 2: Start the FastAPI HTTPS Backend
 
+#### One-Click Launcher (Windows — Recommended)
+Double-click **`start_backend.bat`** (or run `.\start_backend.ps1` in PowerShell) from the repository root. It automatically:
+- Creates the Python virtual environment and installs dependencies if missing
+- Creates `backend\.env` and generates `cert.pem` / `key.pem` if missing
+- Prints your PC's local IPv4 address(es) and default `X-API-Key`
+- Starts the HTTPS FastAPI server on port `8000`
+
+> **Firewall tip:** If your phone or ESP32 cannot reach port `8000`, allow Python / TCP port `8000` through Windows Defender Firewall on Private networks.
+
+<details>
+<summary>Manual Setup Steps (if you prefer running commands yourself)</summary>
+
 1. **Create & activate a Python virtual environment** (skip if `.venv` already exists):
    ```powershell
    cd Smart-Patient-monitor
@@ -82,7 +94,8 @@ cd Biomedical_Engineering_Project
    ipconfig
    ```
    Look for the **IPv4 Address** under your active Wi-Fi adapter (e.g., `192.168.1.50`).
-   > **Firewall tip:** If your phone or ESP32 cannot reach port `8000`, allow Python / TCP port `8000` through Windows Defender Firewall on Private networks.
+
+</details>
 
 ---
 
