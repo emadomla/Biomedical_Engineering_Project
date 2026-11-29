@@ -1,380 +1,371 @@
 /*
  * =====================================================================================
- *  PROJECT: Biomedical Patient Telemetry - ESP32 Firmware
- *  FEATURE: Secure HTTPS Telemetry + 2-Minute Inactivity Deep Sleep & Auto Wake-Up
+ *  PROJECT: Smart Patient Monitor - ESP32 Firmware
+ *  HARDWARE: AD8232 ECG + MAX30102 Pulse Oximeter + Deep Sleep Power Management
  * =====================================================================================
  *
- *  👋 HELLO TEAM / COLLABORATOR!
- *  This firmware is built to send biomedical vital signs to our FastAPI backend safely.
- *  Here is a quick summary of what this code does so you don't have to guess:
+ *  Hardware Pinout:
+ *  - AD8232 ECG:
+ *      OUTPUT   = GPIO 34 (ADC1_CH6, 12-bit, ADC_11db attenuation)
+ *      LO+      = GPIO 32 (Lead-off detect +)
+ *      LO-      = GPIO 33 (Lead-off detect -)
+ *  - MAX30102 Pulse Oximeter:
+ *      SDA      = GPIO 21
+ *      SCL      = GPIO 22
+ *      INT/WAKE = GPIO 27 (RTC GPIO 17, ext0 wake-up source on LOW)
  *
- *  1. SECURE HTTPS & AUTHENTICATION:
- *     - Encrypts all sensor data in transit using TLS (WiFiClientSecure).
- *     - Authenticates every transmission using a secret 'X-API-Key' header.
- *     - By default, it uses 'setInsecure()' so we can test HTTPS on local IP addresses 
- *       (like 192.168.x.x) without having to buy or configure a public SSL domain.
- *
- *  2. AUTOMATIC 2-MINUTE DEEP SLEEP:
- *     - When sensors are detached (or inactive) for 2 minutes (120 seconds), the ESP32
- *       shuts down Wi-Fi, radio, and CPU into Deep Sleep to preserve battery life (~10µA).
- *     - Before sleeping, it sends a final graceful disconnect message to the backend.
- *
- *  3. AUTOMATIC HARDWARE WAKE-UP:
- *     - Wakes up automatically when the sensor line goes LOW (WAKEUP_SENSOR_PIN).
- *     - Also wakes up if you press the built-in 'BOOT' button (GPIO 0) on the dev board.
- *     - Automatically diagnoses and logs the exact wake-up cause on boot.
- *
- *  4. NO HARDWARE YET? (BUILT-IN SERIAL SIMULATOR):
- *     - Open the Serial Monitor (115200 baud) and type:
- *       • 'd' -> Simulates sensor detached (starts the 2-minute countdown).
- *       • 'c' -> Simulates sensor attached (resets the countdown and sends data).
- *       • 's' -> Forces the ESP32 to enter deep sleep immediately.
+ *  Core Logic:
+ *  1. ECG sampled at 100 Hz (every 10 ms) into 25-sample batches (250 ms total batch).
+ *     - If LO+ or LO- is HIGH, samples are recorded as -1.
+ *  2. MAX30102 polled for IR and Red FIFO samples.
+ *     - Finger detection threshold: IR > 25000.
+ *     - Real-time beat detection and rolling average BPM via SparkFun heartRate algorithm.
+ *  3. Dynamic Power & Sleep Management:
+ *     - Wi-Fi powers ON only when finger is detected or ECG leads are connected.
+ *     - Wi-Fi shuts OFF after 5 seconds of continuous inactivity (no finger and leads off).
+ *     - ESP32 enters deep sleep (ext0 on GPIO 27 LOW) after 2 minutes of inactivity.
+ *     - A graceful telemetry packet (BPM=0, SpO2=0.0) is transmitted before deep sleep.
+ *  4. Telemetry transmitted over HTTPS using WiFiClientSecure with client.setInsecure()
+ *     and constant-time matching header "X-API-Key: bme_secret_esp32_key_2026".
  * =====================================================================================
  */
 
+#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <esp_sleep.h>
+#include "MAX30105.h"
+#include "heartRate.h"
 
 // ==============================================================================
-// 🛠️ CONFIGURATION SECTION (Change your settings here!)
+// 1. PIN DEFINITIONS & CONSTANTS
 // ==============================================================================
+// AD8232 ECG Pins
+#define PIN_ECG_OUT             34
+#define PIN_LO_PLUS             32
+#define PIN_LO_MINUS            33
 
-// ------------------------------------------------------------------------------
-// 1. Security & Authentication Settings
-// ------------------------------------------------------------------------------
-// This secret key MUST match the 'ESP32_API_KEY' in the backend '.env' file.
-// If the key is wrong or missing, the server will reject requests with '401 Unauthorized'.
-#define ESP32_API_KEY           "bme_secret_esp32_key_2026"
+// MAX30102 I2C & Wakeup Pins
+#define PIN_I2C_SDA             21
+#define PIN_I2C_SCL             22
+#define PIN_WAKE                27  // RTC GPIO 17 on ESP32
 
-// SSL/TLS Certificate Mode:
-// - Set to 0 (Default): Uses client.setInsecure(). This provides full TLS encryption
-//   for local development (e.g. 192.168.x.x) without needing a public Certificate Authority.
-// - Set to 1: Validates against 'SERVER_ROOT_CA' below (use when deployed to a real public domain).
-#define USE_STRICT_SSL_CERT     0
+// Network & Backend Configuration
+const char* WIFI_SSID         = "YOUR_WIFI_NAME";
+const char* WIFI_PASS         = "YOUR_WIFI_PASSWORD";
+const char* SERVER_URL        = "https://YOUR_SERVER_IP:8000/api/v1/measurements";
+const char* API_KEY           = "bme_secret_esp32_key_2026";
+const char* DEVICE_ID         = "esp32-01";
 
-// Optional: Root Certificate Authority (CA) certificate used when USE_STRICT_SSL_CERT = 1.
-const char* SERVER_ROOT_CA = \
-"-----BEGIN CERTIFICATE-----\n" \
-"MIIDrzCCApegAwIBAgIQCDvgVpBCRrGhdKedrN48TzANBgkqhkiG9w0BAQsFADBh\n" \
-"...\n" \
-"-----END CERTIFICATE-----\n";
-
-// ------------------------------------------------------------------------------
-// 2. Hardware Wake-Up Pin Settings
-// ------------------------------------------------------------------------------
-// When the real sensor is attached (e.g. MAX30102 INT pin or AD8232 leads-off pin),
-// this RTC GPIO will trigger and wake the ESP32 from deep sleep instantly.
-// NOTE: Must be an RTC-capable GPIO (GPIO 0, 2, 4, 12-15, 25-27, 32-36, 39).
-#define WAKEUP_SENSOR_PIN       4       // RTC GPIO 4 (change to whichever pin your sensor INT is wired to)
-#define WAKEUP_PIN_LEVEL        0       // 0 = Wake on LOW (sensor line pulled to GND when active)
-                                        // 1 = Wake on HIGH
-
-// ------------------------------------------------------------------------------
-// 3. Inactivity & Deep Sleep Timers
-// ------------------------------------------------------------------------------
-// Inactivity timeout: How long to wait with NO sensor activity before sleeping.
-// Set TEST_FAST_TIMEOUT to 1 if you want to test in 30 seconds instead of waiting 2 minutes!
-#define TEST_FAST_TIMEOUT       0
-
-#if TEST_FAST_TIMEOUT
-  #define INACTIVITY_TIMEOUT_MS 30000UL   // 30 seconds (quick test mode)
-#else
-  #define INACTIVITY_TIMEOUT_MS 120000UL  // 120 seconds (2 minutes production default)
-#endif
-
-// How often (in milliseconds) the ESP32 sends telemetry to the server while active:
-#define SEND_INTERVAL_MS        10000UL   // Send data every 10 seconds
-
-// ------------------------------------------------------------------------------
-// 4. Wi-Fi & Backend Endpoint Configuration
-// ------------------------------------------------------------------------------
-// Enter your local Wi-Fi router or hotspot details here:
-const char* WIFI_SSID     = "WIFI_NAME";
-const char* WIFI_PASSWORD = "WIFI_PASSWORD";
-
-// Enter your computer's local LAN IP running the FastAPI backend:
-// Example: "https://192.168.1.50:8000/api/v1/measurements"
-const char* SERVER_URL    = "https://192.168.1.0:8000/api/v1/measurements";
-
-// Unique identifier for this patient monitor hardware unit:
-const char* DEVICE_ID     = "esp32_001";
-
+// Timing & Threshold Constants
+#define ECG_SAMPLE_INTERVAL_MS  10UL       // 100 Hz ECG sampling (10 ms)
+#define ECG_BATCH_SIZE          25         // 25 samples = 250 ms batch window
+#define IR_FINGER_THRESHOLD     25000L     // Minimum IR value for finger presence
+#define WIFI_IDLE_TIMEOUT_MS    5000UL     // 5 seconds of idle before Wi-Fi turns off
+#define DEEP_SLEEP_TIMEOUT_MS   120000UL   // 2 minutes (120 seconds) before deep sleep
 
 // ==============================================================================
-// ⏱️ STATE TRACKING VARIABLES
+// 2. HARDWARE INSTANCES & STATE VARIABLES
 // ==============================================================================
-unsigned long lastSendTime = 0;          // Timestamp of the last successful transmission
-unsigned long lastSensorActiveTime = 0;  // Timestamp of the last detected sensor signal
-bool sensorAttached = true;              // Flag: Is the patient currently wearing the sensor?
-unsigned long lastCountdownLog = 0;      // Timer to throttle countdown prints in Serial
+MAX30105 particleSensor;
 
+// ECG buffer and indexing
+int ecgBatch[ECG_BATCH_SIZE];
+uint8_t ecgSampleIndex = 0;
+unsigned long lastEcgSampleTime = 0;
+
+// Optical sensor readings
+uint32_t latestIrValue = 0;
+uint32_t latestRedValue = 0;
+bool fingerDetected = false;
+bool leadsConnected = false;
+
+// Heart rate calculation (rolling average)
+const byte RATE_SIZE = 4;
+byte rates[RATE_SIZE];
+byte rateSpot = 0;
+long lastBeatTime = 0;
+int currentBpm = 0;
+
+// Power state tracking
+bool isWifiConnected = false;
+unsigned long lastActiveTime = 0;
+unsigned long lastBatchSendTime = 0;
 
 // ==============================================================================
-// 🔍 DIAGNOSTICS: Check Why the ESP32 Woke Up
+// 3. WI-FI & POWER MANAGEMENT HELPERS
 // ==============================================================================
-// After deep sleep, the ESP32 restarts setup() like a fresh boot.
-// This function checks the RTC controller to tell us how it was woken up.
-void printWakeupReason() {
-  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
 
-  Serial.println("\n==========================================");
-  switch (wakeup_reason) {
-    case ESP_SLEEP_WAKEUP_EXT0:
-      // Woken up by the primary sensor line (e.g. finger placed on sensor)
-      Serial.printf("[WAKEUP] Woke up from Deep Sleep by SENSOR signal on RTC GPIO %d!\n", WAKEUP_SENSOR_PIN);
-      break;
-    case ESP_SLEEP_WAKEUP_EXT1:
-      // Woken up by the BOOT button (GPIO 0)
-      Serial.println("[WAKEUP] Woke up from Deep Sleep by BOOT button (GPIO 0)!");
-      break;
-    case ESP_SLEEP_WAKEUP_TIMER:
-      Serial.println("[WAKEUP] Woke up by internal Timer!");
-      break;
-    default:
-      // First boot / regular power cable plugged in
-      Serial.printf("[STARTUP] Fresh Power-On or Manual Reset (Cause code: %d)\n", wakeup_reason);
-      break;
+/**
+ * Turns on the Wi-Fi subsystem and connects to the specified AP.
+ */
+void enableWiFi() {
+  if (isWifiConnected && WiFi.status() == WL_CONNECTED) {
+    return;
   }
-  Serial.println("==========================================\n");
-}
 
-
-// ==============================================================================
-// 📡 WI-FI CONNECTION HANDLER
-// ==============================================================================
-void connectToWiFi() {
-  Serial.print("[WIFI] Connecting to Wi-Fi");
+  Serial.println("[WIFI] Activating Wi-Fi module...");
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
 
-  // Attempt connection for up to 10 seconds (20 x 500ms)
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 8000) {
+    delay(200);
     Serial.print(".");
-    attempts++;
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\n[WIFI] Connected successfully!");
-    Serial.print("[WIFI] Assigned ESP32 IP: ");
-    Serial.println(WiFi.localIP());
+    isWifiConnected = true;
+    Serial.println("\n[WIFI] Connected. IP: " + WiFi.localIP().toString());
   } else {
-    Serial.println("\n[WIFI] Warning: Could not connect to Wi-Fi. (Running in offline/simulation mode)");
+    Serial.println("\n[WIFI] Connection failed or AP not reachable.");
+    isWifiConnected = false;
   }
 }
 
-
-// ==============================================================================
-// 🔒 SECURE HTTPS TELEMETRY SENDER
-// ==============================================================================
-// Sends patient measurements over TLS/HTTPS with the required 'X-API-Key' header.
-void sendMeasurement(int heartRate, float spo2, const char* statusNote) {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[HTTPS] Wi-Fi is offline, skipping transmission.");
+/**
+ * Gracefully disconnects and powers down the Wi-Fi radio to conserve battery.
+ */
+void disableWiFi() {
+  if (!isWifiConnected && WiFi.status() != WL_CONNECTED) {
     return;
   }
 
-  // 1. Initialize the TLS secure client
-  WiFiClientSecure client;
-
-  if (USE_STRICT_SSL_CERT) {
-    // Production mode: verifies against the embedded Root CA certificate
-    client.setCACert(SERVER_ROOT_CA);
-    Serial.println("[TLS] Using strict CA root certificate verification.");
-  } else {
-    // Development mode: encrypts data over TLS without requiring a domain CA chain
-    client.setInsecure();
-  }
-
-  // 2. Open HTTPS connection to FastAPI
-  HTTPClient https;
-  if (!https.begin(client, SERVER_URL)) {
-    Serial.println("[HTTPS] Error: Could not initialize secure connection to server.");
-    return;
-  }
-
-  // 3. Inject Security Headers
-  // - 'Content-Type': Tells FastAPI we are sending JSON
-  // - 'X-API-Key': The shared secret password required by our backend
-  https.addHeader("Content-Type", "application/json");
-  https.addHeader("X-API-Key", ESP32_API_KEY);
-
-  // 4. Construct JSON payload matching FastAPI's 'MeasurementInput' model
-  String payload = "{\"device_id\":\"" + String(DEVICE_ID) + "\","
-                 + "\"heart_rate_bpm\":" + String(heartRate) + ","
-                 + "\"spo2_percent\":" + String(spo2, 1) + "}";
-
-  Serial.printf("[HTTPS] Sending encrypted packet (%s): %s\n", statusNote, payload.c_str());
-  int statusCode = https.POST(payload);
-
-  // 5. Evaluate Response
-  Serial.printf("[HTTPS] Server Response Status: %d\n", statusCode);
-  if (statusCode == 200) {
-    Serial.print("[HTTPS] Verified Response Body: ");
-    Serial.println(https.getString());
-  } else if (statusCode == 401) {
-    // 401 means the API key was missing or didn't match the backend .env!
-    Serial.println("[AUTH ERROR] 401 Unauthorized! Check that ESP32_API_KEY matches the backend .env file.");
-  } else if (statusCode > 0) {
-    Serial.printf("[HTTPS] Response (%d): %s\n", statusCode, https.getString().c_str());
-  } else {
-    Serial.printf("[HTTPS] Network/Connection error: %s\n", HTTPClient::errorToString(statusCode).c_str());
-  }
-
-  // Always free up HTTPS connection resources
-  https.end();
-}
-
-
-// ==============================================================================
-// 🌙 GRACEFUL DEEP SLEEP SHUTDOWN
-// ==============================================================================
-// Shuts down Wi-Fi, notifies the backend, arms the wake-up interrupts, and sleeps.
-void enterDeepSleep() {
-  Serial.println("\n==========================================");
-  Serial.printf("[SLEEP] Inactivity condition met (No sensor signal for %lu seconds).\n", INACTIVITY_TIMEOUT_MS / 1000);
-  Serial.println("[SLEEP] Beginning graceful shutdown sequence...");
-
-  // Step 1: Send a final '0 BPM / 0% SpO2' packet so the dashboard/server knows
-  // that the patient detached the unit intentionally (rather than a crash or dead battery)
-  sendMeasurement(0, 0.0, "DEEP_SLEEP_NOTIFICATION");
-
-  // Step 2: Power down Wi-Fi and Radio to prevent sleep current leaks
-  Serial.println("[SLEEP] Powering down Wi-Fi and radio...");
+  Serial.println("[WIFI] Inactivity detected. Powering down Wi-Fi modem...");
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
-  delay(100);
+  isWifiConnected = false;
+}
 
-  // Step 3: Arm Automatic Hardware Wake-Up Sources
-  // A. Primary: Sensor Interrupt pin (wakes when sensor line triggers)
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)WAKEUP_SENSOR_PIN, WAKEUP_PIN_LEVEL);
+// ==============================================================================
+// 4. SECURE HTTPS TELEMETRY SENDER
+// ==============================================================================
 
-  // B. Secondary Fallback: Dev board BOOT button (GPIO 0) for manual patient wake-up
-  if (WAKEUP_SENSOR_PIN != 0) {
-    esp_sleep_enable_ext1_wakeup(1ULL << 0, ESP_EXT1_WAKEUP_ALL_LOW);
+/**
+ * Transmits telemetry payload matching the FastAPI MeasurementInput schema.
+ */
+bool sendTelemetryPayload(int bpm, bool isGracefulSleep, uint32_t irVal, uint32_t redVal, const int* ecgData, size_t ecgLen) {
+  if (WiFi.status() != WL_CONNECTED) {
+    enableWiFi();
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("[HTTPS] Cannot transmit: Wi-Fi offline.");
+      return false;
+    }
   }
 
-  Serial.printf("[SLEEP] Armed automatic sensor wake-up on GPIO %d (active %s).\n",
-                WAKEUP_SENSOR_PIN, WAKEUP_PIN_LEVEL == 0 ? "LOW" : "HIGH");
-  Serial.println("[SLEEP] ESP32 is entering Deep Sleep NOW (~10µA power draw). Goodnight! (ZZZ)");
-  Serial.println("==========================================\n");
-  Serial.flush(); // Ensure all serial bytes are transmitted before CPU sleeps
+  WiFiClientSecure client;
+  client.setInsecure(); // Permits self-signed certificates without CA root chain
 
-  // Step 4: Shut down CPU and enter Deep Sleep
+  HTTPClient http;
+  if (!http.begin(client, SERVER_URL)) {
+    Serial.println("[HTTPS] Failed to initialize connection to server.");
+    return false;
+  }
+
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", API_KEY);
+
+  // Construct JSON payload
+  // MeasurementInput:
+  // device_id: str, heart_rate_bpm: int, spo2_percent: float | None, ir: int, red: int, ecg: list[int]
+  String payload = "{";
+  payload += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  payload += "\"heart_rate_bpm\":" + String(bpm) + ",";
+  if (isGracefulSleep) {
+    payload += "\"spo2_percent\":0.0,";
+  } else {
+    payload += "\"spo2_percent\":null,";
+  }
+  payload += "\"ir\":" + String(irVal) + ",";
+  payload += "\"red\":" + String(redVal) + ",";
+  payload += "\"ecg\":[";
+  for (size_t i = 0; i < ecgLen; i++) {
+    payload += String(ecgData[i]);
+    if (i < ecgLen - 1) {
+      payload += ",";
+    }
+  }
+  payload += "]}";
+
+  int httpCode = http.POST(payload);
+  bool success = (httpCode == 200);
+
+  if (success) {
+    Serial.printf("[HTTPS] POST %d | BPM: %d | IR: %u | ECG samples: %d\n", httpCode, bpm, irVal, ecgLen);
+  } else {
+    Serial.printf("[HTTPS] POST Failed (%d): %s\n", httpCode, httpCode > 0 ? http.getString().c_str() : "Connection timeout");
+  }
+
+  http.end();
+  return success;
+}
+
+/**
+ * Prepares and enters ESP32 ext0 deep sleep.
+ */
+void enterDeepSleepSequence() {
+  Serial.println("\n[SLEEP] 2 minutes of continuous inactivity reached.");
+  Serial.println("[SLEEP] Transmitting graceful disconnect packet (BPM=0, SpO2=0.0)...");
+
+  // Transmit graceful sleep state packet
+  int emptyEcg[ECG_BATCH_SIZE] = {0};
+  enableWiFi();
+  sendTelemetryPayload(0, true, 0, 0, emptyEcg, ECG_BATCH_SIZE);
+
+  // Power down Wi-Fi completely
+  disableWiFi();
+
+  // Arm ext0 RTC wake-up on MAX30102 INT line (GPIO 27) pulling LOW
+  Serial.printf("[SLEEP] Arming ext0 wake-up on GPIO %d (LOW level)...\n", PIN_WAKE);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_WAKE, 0);
+
+  Serial.println("[SLEEP] Entering Deep Sleep. Goodnight!");
+  Serial.flush();
   esp_deep_sleep_start();
 }
 
-
 // ==============================================================================
-// ⌨️ SERIAL MONITOR SIMULATION CONTROLS
-// ==============================================================================
-// Allows testing sensor detachment & sleep without physical hardware attached.
-void handleSerialCommands() {
-  if (Serial.available() > 0) {
-    char cmd = (char)Serial.read();
-
-    if (cmd == 'd' || cmd == 'D') {
-      // Patient removed sensor -> triggers the 2-minute countdown
-      sensorAttached = false;
-      Serial.println("\n[SIMULATION] Sensor DETACHED (Patient removed sensor). 2-Minute countdown started!");
-    } else if (cmd == 'c' || cmd == 'C') {
-      // Patient reconnected sensor -> cancels countdown and resumes sending
-      sensorAttached = true;
-      lastSensorActiveTime = millis();
-      Serial.println("\n[SIMULATION] Sensor ATTACHED (Signal detected). Countdown cancelled & timer reset!");
-    } else if (cmd == 's' || cmd == 'S') {
-      // Immediately test entering deep sleep
-      Serial.println("\n[SIMULATION] Manual immediate sleep requested.");
-      enterDeepSleep();
-    }
-  }
-}
-
-
-// ==============================================================================
-// 🚀 ARDUINO SETUP (Runs once on power-on or wake-up)
+// 5. SETUP & SENSOR INITIALIZATION
 // ==============================================================================
 void setup() {
   Serial.begin(115200);
-  delay(1000); // Allow serial monitor to open
+  delay(1000);
 
-  // Print startup diagnostics & wake-up cause
-  printWakeupReason();
+  Serial.println("\n=======================================================");
+  Serial.println("  Smart Patient Monitor - ESP32 Telemetry Firmware     ");
+  Serial.println("=======================================================");
 
-  Serial.println("-----------------------------------------------------------------");
-  Serial.println("🏥 SECURE BIOMONITOR ESP32 TELEMETRY (HTTPS + API-KEY + DEEP SLEEP)");
-  Serial.printf("Endpoint:           %s\n", SERVER_URL);
-  Serial.printf("API Key Configured: %s\n", (strlen(ESP32_API_KEY) > 0 ? "YES" : "NO"));
-  Serial.printf("Inactivity Timeout: %lu seconds\n", INACTIVITY_TIMEOUT_MS / 1000);
-  Serial.printf("Sensor Wakeup Pin:  GPIO %d\n", WAKEUP_SENSOR_PIN);
-  Serial.println("\n💡 SIMULATION CONTROLS (Type letter into Serial Monitor):");
-  Serial.println("   'd' -> Simulate sensor detached (starts countdown to sleep)");
-  Serial.println("   'c' -> Simulate sensor attached (resumes sending & resets timer)");
-  Serial.println("   's' -> Put ESP32 into deep sleep immediately");
-  Serial.println("-----------------------------------------------------------------\n");
-
-  // Connect to Wi-Fi
-  connectToWiFi();
-
-  // Configure the hardware wake-up pin as input with internal pull-up / pull-down
-  if (WAKEUP_PIN_LEVEL == 0) {
-    pinMode(WAKEUP_SENSOR_PIN, INPUT_PULLUP);
+  // Diagnose wake-up reason
+  esp_sleep_wakeup_cause_t wakeupReason = esp_sleep_get_wakeup_cause();
+  if (wakeupReason == ESP_SLEEP_WAKEUP_EXT0) {
+    Serial.println("[WAKE] Woken up from Deep Sleep by MAX30102 INT (GPIO 27)!");
   } else {
-    pinMode(WAKEUP_SENSOR_PIN, INPUT_PULLDOWN);
+    Serial.printf("[BOOT] Initial startup / power cycle (Cause: %d)\n", wakeupReason);
   }
 
-  // Initialize active timer
-  lastSensorActiveTime = millis();
+  // Configure AD8232 ECG pins
+  pinMode(PIN_LO_PLUS, INPUT);
+  pinMode(PIN_LO_MINUS, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_ECG_OUT, ADC_11db);
+
+  // Configure MAX30102 Wake/INT pin with internal pull-up
+  pinMode(PIN_WAKE, INPUT_PULLUP);
+
+  // Initialize I2C communication
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+
+  // Initialize MAX30102 sensor
+  if (!particleSensor.begin(Wire, I2C_SPEED_FAST)) {
+    Serial.println("[ERROR] MAX30102 was not detected. Check I2C wiring (SDA=21, SCL=22).");
+  } else {
+    Serial.println("[MAX30102] Sensor initialized successfully.");
+    // Configure default sample settings: red/IR LEDs, 400Hz sample rate, 411us pulse width
+    particleSensor.setup();
+    particleSensor.setPulseAmplitudeRed(0x1F); // Low-to-medium power for red LED
+    particleSensor.setPulseAmplitudeIR(0x1F);  // Low-to-medium power for IR LED
+    particleSensor.setPulseAmplitudeGreen(0);  // Disable green LED
+  }
+
+  // Pre-fill ECG batch buffer
+  for (int i = 0; i < ECG_BATCH_SIZE; i++) {
+    ecgBatch[i] = -1;
+  }
+
+  lastActiveTime = millis();
 }
 
-
 // ==============================================================================
-// 🔄 ARDUINO MAIN LOOP
+// 6. MAIN EXECUTION LOOP
 // ==============================================================================
 void loop() {
-  unsigned long now = millis();
-
-  // Check if collaborator typed any simulation commands into Serial
-  handleSerialCommands();
+  unsigned long currentMillis = millis();
 
   // ----------------------------------------------------------------------------
-  // CASE A: Sensor is attached and actively measuring patient
+  // A. MAX30102 Sampling & Beat Detection
   // ----------------------------------------------------------------------------
-  if (sensorAttached) {
-    // Keep resetting the inactivity timer while signal is detected
-    lastSensorActiveTime = now;
+  latestIrValue = particleSensor.getIR();
+  latestRedValue = particleSensor.getRed();
 
-    // Send telemetry packet every SEND_INTERVAL_MS (e.g. 10 seconds)
-    if (now - lastSendTime >= SEND_INTERVAL_MS) {
-      lastSendTime = now;
+  if (latestIrValue > IR_FINGER_THRESHOLD) {
+    fingerDetected = true;
+    lastActiveTime = currentMillis;
 
-      // Simulated vital signs (75 BPM, 98.5% SpO2)
-      sendMeasurement(75, 98.5, "ACTIVE_VITAL_SIGNS");
+    // Check for heart beat
+    if (checkForBeat(latestIrValue)) {
+      long delta = currentMillis - lastBeatTime;
+      lastBeatTime = currentMillis;
+
+      if (delta > 0) {
+        float beatsPerMinute = 60000.0f / (float)delta;
+        if (beatsPerMinute >= 20.0f && beatsPerMinute <= 255.0f) {
+          rates[rateSpot++] = (byte)beatsPerMinute;
+          rateSpot %= RATE_SIZE;
+
+          int beatSum = 0;
+          for (byte b = 0; b < RATE_SIZE; b++) {
+            beatSum += rates[b];
+          }
+          currentBpm = beatSum / RATE_SIZE;
+        }
+      }
     }
-  }
-  // ----------------------------------------------------------------------------
-  // CASE B: Sensor is detached / no signal -> countdown to Deep Sleep
-  // ----------------------------------------------------------------------------
-  else {
-    unsigned long idleElapsed = now - lastSensorActiveTime;
-
-    // Print countdown reminder every 10 seconds so collaborator sees progress
-    if (now - lastCountdownLog >= 10000UL) {
-      lastCountdownLog = now;
-      unsigned long secondsLeft = (INACTIVITY_TIMEOUT_MS > idleElapsed) 
-                                ? (INACTIVITY_TIMEOUT_MS - idleElapsed) / 1000 
-                                : 0;
-      Serial.printf("[INACTIVITY] Sensor detached! Entering Deep Sleep in %lu seconds...\n", secondsLeft);
-    }
-
-    // When 2 minutes (120 seconds) have passed without sensor: Sleep!
-    if (idleElapsed >= INACTIVITY_TIMEOUT_MS) {
-      enterDeepSleep();
-    }
+  } else {
+    fingerDetected = false;
+    currentBpm = 0;
   }
 
-  delay(10); // Yield to FreeRTOS background watchdog
+  // ----------------------------------------------------------------------------
+  // B. AD8232 ECG 100 Hz Sampling (every 10 ms)
+  // ----------------------------------------------------------------------------
+  if (currentMillis - lastEcgSampleTime >= ECG_SAMPLE_INTERVAL_MS) {
+    lastEcgSampleTime = currentMillis;
+
+    bool loPlus = (digitalRead(PIN_LO_PLUS) == HIGH);
+    bool loMinus = (digitalRead(PIN_LO_MINUS) == HIGH);
+
+    if (loPlus || loMinus) {
+      // Lead off condition detected
+      ecgBatch[ecgSampleIndex] = -1;
+      leadsConnected = false;
+    } else {
+      // Leads connected, capture 12-bit ADC voltage sample
+      ecgBatch[ecgSampleIndex] = analogRead(PIN_ECG_OUT);
+      leadsConnected = true;
+      lastActiveTime = currentMillis;
+    }
+
+    ecgSampleIndex++;
+
+    // When 25 samples are collected (250 ms period)
+    if (ecgSampleIndex >= ECG_BATCH_SIZE) {
+      ecgSampleIndex = 0;
+
+      // Check if patient is actively connected (either finger present or ECG leads on)
+      if (fingerDetected || leadsConnected) {
+        enableWiFi();
+        sendTelemetryPayload(currentBpm, false, latestIrValue, latestRedValue, ecgBatch, ECG_BATCH_SIZE);
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------------------
+  // C. Inactivity and Sleep Timing Logic
+  // ----------------------------------------------------------------------------
+  unsigned long idleDuration = currentMillis - lastActiveTime;
+
+  // 1. Idle Wi-Fi shutdown: turn OFF radio after 5 seconds without sensor contact
+  if (!fingerDetected && !leadsConnected) {
+    if (idleDuration >= WIFI_IDLE_TIMEOUT_MS && isWifiConnected) {
+      disableWiFi();
+    }
+
+    // 2. Deep Sleep trigger: after 2 minutes of continuous inactivity
+    if (idleDuration >= DEEP_SLEEP_TIMEOUT_MS) {
+      enterDeepSleepSequence();
+    }
+  }
+
+  delay(2); // Small yield to prevent FreeRTOS watchdog starvation
 }

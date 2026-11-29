@@ -10,6 +10,7 @@ __pycache__/
 # Secrets and environment variables
 .env
 **/.env
+*.pem
 
 # Testing artifacts
 .pytest_cache/

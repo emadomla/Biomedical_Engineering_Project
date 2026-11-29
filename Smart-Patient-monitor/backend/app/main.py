@@ -33,10 +33,16 @@
 import logging
 import os
 import secrets
+from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Security, Request, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
+
+# -----------------------------------------------------------------------------------
+# In-memory storage for the latest measurement
+# -----------------------------------------------------------------------------------
+latest_measurement: dict | None = None
 
 # -----------------------------------------------------------------------------------
 # 1. Logging Setup (Formats logs with timestamps and severity levels)
@@ -128,9 +134,12 @@ class MeasurementInput(BaseModel):
     Validates incoming JSON telemetry sent from the ESP32.
     If the ESP32 sends invalid data (e.g. heart rate > 300), FastAPI rejects it automatically.
     """
-    device_id: str = Field(min_length=1, max_length=64, description="Unique hardware identifier")
-    heart_rate_bpm: int = Field(ge=0, le=300, description="Heart rate in beats per minute (0 = offline/sleep)")
-    spo2_percent: float = Field(ge=0, le=100, description="Blood oxygen saturation percentage (0 = offline/sleep)")
+    device_id: str = Field(default="esp32-01", min_length=1, max_length=64)
+    heart_rate_bpm: int = Field(ge=0, le=300)
+    spo2_percent: float | None = Field(default=None, ge=0, le=100)
+    ir: int = Field(default=0, ge=0)
+    red: int = Field(default=0, ge=0)
+    ecg: list[int] = Field(default_factory=list)
 
 
 # -----------------------------------------------------------------------------------
@@ -161,10 +170,11 @@ def receive_measurement(measurement: MeasurementInput, request: Request):
     PROTECTED ENDPOINT: Receives authenticated vital signs from the ESP32.
     Only runs if 'verify_api_key' passes.
     """
+    global latest_measurement
     client_ip = request.client.host if request.client else "unknown"
 
     # Check for sleep/shutdown notification sent by the ESP32
-    if measurement.heart_rate_bpm == 0 and measurement.spo2_percent == 0.0:
+    if measurement.heart_rate_bpm == 0 and (measurement.spo2_percent == 0.0 or measurement.spo2_percent is None):
         logger.info(
             f"[PATIENT MONITOR] Device '{measurement.device_id}' (IP: {client_ip}) "
             f"entered DEEP SLEEP (Sensors detached / idle)."
@@ -175,9 +185,26 @@ def receive_measurement(measurement: MeasurementInput, request: Request):
             f"(IP: {client_ip}) -> Heart Rate: {measurement.heart_rate_bpm} BPM | SpO2: {measurement.spo2_percent}%"
         )
 
+    # Save measurement with server UTC timestamp
+    measurement_dict = measurement.model_dump()
+    latest_measurement = {
+        **measurement_dict,
+        "server_timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
     # Return confirmation back to the ESP32
     return {
         "status": "received",
         "message": "Measurement received and authenticated successfully",
-        "data": measurement.model_dump(),
+        "data": measurement_dict,
     }
+
+
+@app.get("/api/v1/measurements/latest", dependencies=[Depends(verify_api_key)])
+def get_latest_measurement():
+    """
+    PROTECTED ENDPOINT: Returns the latest recorded vital signs or no_data status.
+    """
+    if latest_measurement is None:
+        return {"status": "no_data"}
+    return latest_measurement
