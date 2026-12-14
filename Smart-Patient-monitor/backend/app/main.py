@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """
 =====================================================================================
  PROJECT: Smart Patient Monitor - Secure FastAPI Backend
@@ -43,6 +44,20 @@ from pydantic import BaseModel, Field
 # In-memory storage for the latest measurement
 # -----------------------------------------------------------------------------------
 latest_measurement: dict | None = None
+=======
+import logging
+import math
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from .database import Base, engine, get_db
+from .models import Measurement, VitalReading
+>>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
 
 # -----------------------------------------------------------------------------------
 # 1. Logging Setup (Formats logs with timestamps and severity levels)
@@ -53,6 +68,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("SmartPatientMonitor.Security")
 
+<<<<<<< HEAD
 # -----------------------------------------------------------------------------------
 # 2. Environment Variables (.env) Loading
 # -----------------------------------------------------------------------------------
@@ -78,6 +94,21 @@ app = FastAPI(
     title="Smart Patient Monitor API (Secure)",
     version="0.2.0",
     description="Secure Biomedical Telemetry API for ESP32 with HTTPS and API Key Authentication."
+=======
+logger = logging.getLogger("smart_patient_monitor")
+
+# Creates missing tables without deleting or replacing existing SQLite tables.
+# For future changes to existing table structures, use Alembic migrations.
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="Smart Patient Monitor API",
+    version="1.0.0",
+    description=(
+        "Receives ESP32/MAX30102 vital packets and stores them in SQLite. "
+        "The /api/vitals route matches the supplied ESP32 firmware payload."
+    ),
+>>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
 )
 
 # Define the security scheme: expects a header named 'X-API-Key'
@@ -130,6 +161,7 @@ def verify_api_key(request: Request, api_key: str = Security(api_key_header)) ->
 # 5. Data Validation Schema (Pydantic Model)
 # -----------------------------------------------------------------------------------
 class MeasurementInput(BaseModel):
+<<<<<<< HEAD
     """
     Validates incoming JSON telemetry sent from the ESP32.
     If the ESP32 sends invalid data (e.g. heart rate > 300), FastAPI rejects it automatically.
@@ -140,6 +172,37 @@ class MeasurementInput(BaseModel):
     ir: int = Field(default=0, ge=0)
     red: int = Field(default=0, ge=0)
     ecg: list[int] = Field(default_factory=list)
+=======
+    """Legacy schema retained for the original /api/v1/measurements endpoint."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    device_id: str = Field(min_length=1, max_length=64)
+    heart_rate_bpm: int = Field(ge=0, le=300)
+    spo2_percent: float = Field(ge=0, le=100, allow_inf_nan=False)
+
+
+class VitalPacketInput(BaseModel):
+    """Payload sent by the ESP32 sketch supplied in this conversation.
+
+    device_id is optional for compatibility with the original sketch, which
+    sends bpm/spo2/ir/red/ecg but does not include a device_id field.
+    """
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    device_id: str = Field(default="esp32-001", min_length=1, max_length=64)
+    bpm: int = Field(gt=0, le=300)
+    spo2: int | None = Field(default=None, ge=0, le=100)
+    ir: int = Field(ge=0, le=4_294_967_295)
+    red: int = Field(ge=0, le=4_294_967_295)
+    ecg: list[float] = Field(default_factory=list, max_length=5000)
+
+    @field_validator("ecg")
+    @classmethod
+    def ecg_values_must_be_finite(cls, values: list[float]) -> list[float]:
+        if any(not math.isfinite(value) for value in values):
+            raise ValueError("ECG samples must be finite numbers")
+        return values
+>>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
 
 
 # -----------------------------------------------------------------------------------
@@ -150,20 +213,84 @@ class MeasurementInput(BaseModel):
 def home():
     """Public welcome route showing API security status."""
     return {
+<<<<<<< HEAD
         "message": "Smart Patient Monitor Backend is running securely",
         "https_enabled": True,
         "auth_required": "X-API-Key header required on /api/v1/measurements"
+=======
+        "message": "Smart Patient Monitor Backend is running",
+        "docs": "/docs",
+        "esp32_endpoint": "POST /api/vitals",
+>>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
     }
 
 
 @app.get("/health")
+<<<<<<< HEAD
 def health_check():
     """Public health-check route (used by monitoring tools to check if backend is alive)."""
+=======
+def health_check(db: Session = Depends(get_db)):
+    """Check both the API process and its database connection."""
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        logger.exception("Database health check failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Database is not available",
+        ) from exc
+    return {"status": "ok", "database": "ok"}
+
+
+# ---------------------------------------------------------------------
+# ESP32 endpoint: this is the endpoint the supplied firmware must call.
+# Example: POST http://LAPTOP_IP:8000/api/vitals
+# ---------------------------------------------------------------------
+@app.post("/api/vitals", status_code=201)
+def receive_vitals(
+    packet: VitalPacketInput,
+    db: Session = Depends(get_db),
+):
+    reading = VitalReading(
+        device_id=packet.device_id,
+        bpm=packet.bpm,
+        spo2=packet.spo2,
+        ir=packet.ir,
+        red=packet.red,
+        ecg_samples=packet.ecg,
+    )
+
+    try:
+        db.add(reading)
+        db.commit()
+        db.refresh(reading)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to save ESP32 vital packet")
+        raise HTTPException(
+            status_code=503,
+            detail="The reading could not be saved to the database",
+        ) from exc
+
+>>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
     return {
-        "status": "ok"
+        "status": "received",
+        "message": "Vital reading saved successfully",
+        "data": {
+            "id": reading.id,
+            "device_id": reading.device_id,
+            "bpm": reading.bpm,
+            "spo2": reading.spo2,
+            "ir": reading.ir,
+            "red": reading.red,
+            "ecg": reading.ecg_samples,
+            "created_at": reading.created_at,
+        },
     }
 
 
+<<<<<<< HEAD
 @app.post("/api/v1/measurements", dependencies=[Depends(verify_api_key)])
 def receive_measurement(measurement: MeasurementInput, request: Request):
     """
@@ -190,6 +317,105 @@ def receive_measurement(measurement: MeasurementInput, request: Request):
     latest_measurement = {
         **measurement_dict,
         "server_timestamp": datetime.now(timezone.utc).isoformat(),
+=======
+@app.get("/api/vitals")
+def list_vitals(
+    device_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    query = db.query(VitalReading)
+
+    if device_id is not None:
+        query = query.filter(VitalReading.device_id == device_id)
+
+    records = (
+        query.order_by(VitalReading.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "count": len(records),
+        "data": [
+            {
+                "id": record.id,
+                "device_id": record.device_id,
+                "bpm": record.bpm,
+                "spo2": record.spo2,
+                "ir": record.ir,
+                "red": record.red,
+                "ecg": record.ecg_samples,
+                "created_at": record.created_at,
+            }
+            for record in records
+        ],
+    }
+
+
+# ---------------------------------------------------------------------
+# Original API kept so the existing Website/tests do not break.
+# ---------------------------------------------------------------------
+@app.post("/api/v1/measurements")
+def receive_measurement(
+    measurement: MeasurementInput,
+    db: Session = Depends(get_db),
+):
+    record = Measurement(**measurement.model_dump())
+    try:
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Failed to save legacy measurement")
+        raise HTTPException(
+            status_code=503,
+            detail="The measurement could not be saved to the database",
+        ) from exc
+
+    return {
+        "status": "received",
+        "message": "Measurement saved successfully",
+        "data": {
+            "id": record.id,
+            "device_id": record.device_id,
+            "heart_rate_bpm": record.heart_rate_bpm,
+            "spo2_percent": record.spo2_percent,
+            "created_at": record.created_at,
+        },
+    }
+
+
+@app.get("/api/v1/measurements")
+def list_measurements(
+    device_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Measurement)
+    if device_id is not None:
+        query = query.filter(Measurement.device_id == device_id)
+
+    records = (
+        query.order_by(Measurement.id.desc())
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "count": len(records),
+        "data": [
+            {
+                "id": record.id,
+                "device_id": record.device_id,
+                "heart_rate_bpm": record.heart_rate_bpm,
+                "spo2_percent": record.spo2_percent,
+                "created_at": record.created_at,
+            }
+            for record in records
+        ],
+>>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
     }
 
     # Return confirmation back to the ESP32
