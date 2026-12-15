@@ -1,55 +1,34 @@
-<<<<<<< HEAD
 """
 =====================================================================================
  PROJECT: Smart Patient Monitor - Secure FastAPI Backend
  FEATURE: Encrypted Telemetry Receiver with Constant-Time API Key Authentication
 =====================================================================================
 
- 👋 HELLO TEAM / COLLABORATOR!
- This is the central backend server that receives live patient vital signs from our
- ESP32 hardware (or simulator).
-
- Here is a quick guide to how security and data processing work in this file:
-
  1. AUTHENTICATION (X-API-Key Header):
-    - Every incoming request to '/api/v1/measurements' MUST include an 'X-API-Key'
-      header containing our shared secret password.
-    - If the header is missing or incorrect, FastAPI immediately returns:
-        HTTP 401 Unauthorized
-    - We use 'secrets.compare_digest' instead of '==' to compare the key. This prevents
-      hackers from guessing our password by measuring CPU execution time (Timing Attack).
+    - Protected routes require an 'X-API-Key' header containing our shared secret.
+    - Missing or incorrect headers immediately return HTTP 401 Unauthorized.
+    - 'secrets.compare_digest' prevents timing attacks.
 
  2. CONFIGURATION VIA .env FILE:
-    - You can set 'ESP32_API_KEY' in the 'backend/.env' file.
-    - If no .env file exists, it defaults to: 'bme_secret_esp32_key_2026'
+    - Set 'ESP32_API_KEY' in 'backend/.env' (defaults to 'bme_secret_esp32_key_2026').
 
  3. RUNNING WITH HTTPS:
-    - To run securely with SSL encryption, generate local certs with:
-        python generate_cert.py
-    - Then launch the server with:
-        uvicorn app.main:app --host 0.0.0.0 --port 8000 --ssl-keyfile key.pem --ssl-certfile cert.pem
+    - Generate local certs: python generate_cert.py
+    - Launch: uvicorn app.main:app --host 0.0.0.0 --port 8000 --ssl-keyfile key.pem --ssl-certfile cert.pem
 =====================================================================================
 """
 
 import logging
+import math
 import os
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, Depends, HTTPException, Security, Request, status
-from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, Field
-
-# -----------------------------------------------------------------------------------
-# In-memory storage for the latest measurement
-# -----------------------------------------------------------------------------------
-latest_measurement: dict | None = None
-=======
-import logging
-import math
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -57,24 +36,27 @@ from sqlalchemy.orm import Session
 
 from .database import Base, engine, get_db
 from .models import Measurement, VitalReading
->>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
+
+# -----------------------------------------------------------------------------------
+# In-memory storage for the latest measurement
+# -----------------------------------------------------------------------------------
+latest_measurement: dict | None = None
 
 # -----------------------------------------------------------------------------------
 # 1. Logging Setup (Formats logs with timestamps and severity levels)
 # -----------------------------------------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("SmartPatientMonitor.Security")
 
-<<<<<<< HEAD
 # -----------------------------------------------------------------------------------
 # 2. Environment Variables (.env) Loading
 # -----------------------------------------------------------------------------------
-# Attempts to load the secret API key from the local '.env' file if present
 try:
     from dotenv import load_dotenv
+
     env_path = Path(__file__).resolve().parent.parent / ".env"
     if env_path.exists():
         load_dotenv(dotenv_path=env_path)
@@ -88,27 +70,26 @@ except ImportError:
 EXPECTED_API_KEY = os.getenv("ESP32_API_KEY", "bme_secret_esp32_key_2026")
 
 # -----------------------------------------------------------------------------------
-# 3. FastAPI Application Initialization
+# 3. Database & FastAPI Application Initialization
 # -----------------------------------------------------------------------------------
-app = FastAPI(
-    title="Smart Patient Monitor API (Secure)",
-    version="0.2.0",
-    description="Secure Biomedical Telemetry API for ESP32 with HTTPS and API Key Authentication."
-=======
-logger = logging.getLogger("smart_patient_monitor")
-
 # Creates missing tables without deleting or replacing existing SQLite tables.
-# For future changes to existing table structures, use Alembic migrations.
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(
-    title="Smart Patient Monitor API",
+    title="Smart Patient Monitor API (Secure)",
     version="1.0.0",
     description=(
-        "Receives ESP32/MAX30102 vital packets and stores them in SQLite. "
-        "The /api/vitals route matches the supplied ESP32 firmware payload."
+        "Secure Biomedical Telemetry API for ESP32 with HTTPS, API Key Authentication, "
+        "and SQLite persistence."
     ),
->>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Define the security scheme: expects a header named 'X-API-Key'
@@ -121,16 +102,10 @@ api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 def verify_api_key(request: Request, api_key: str = Security(api_key_header)) -> str:
     """
     FastAPI Dependency that checks every incoming request for a valid 'X-API-Key'.
-    
-    Why use secrets.compare_digest()?
-    Standard string comparison ('key1 == key2') stops checking at the first mismatched
-    character, creating tiny variations in response time. Hackers can exploit this 
-    (Timing Attacks) to guess keys character-by-character. 
-    'compare_digest' always takes the exact same time regardless of matches!
+    Uses secrets.compare_digest() for constant-time comparison to prevent timing attacks.
     """
     client_ip = request.client.host if request.client else "unknown"
 
-    # Case 1: Header was completely missing
     if not api_key:
         logger.warning(
             f"[SECURITY AUDIT] Unauthorized attempt: Missing 'X-API-Key' header from IP: {client_ip} "
@@ -138,10 +113,9 @@ def verify_api_key(request: Request, api_key: str = Security(api_key_header)) ->
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing 'X-API-Key' authentication header."
+            detail="Missing 'X-API-Key' authentication header.",
         )
 
-    # Case 2: Header was provided, but does not match our secret key
     if not secrets.compare_digest(api_key, EXPECTED_API_KEY):
         masked_key = api_key[:3] + "..." if len(api_key) > 3 else "***"
         logger.warning(
@@ -150,43 +124,35 @@ def verify_api_key(request: Request, api_key: str = Security(api_key_header)) ->
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid 'X-API-Key' authentication credential."
+            detail="Invalid 'X-API-Key' authentication credential.",
         )
 
-    # Success: Key is verified
     return api_key
 
 
 # -----------------------------------------------------------------------------------
-# 5. Data Validation Schema (Pydantic Model)
+# 5. Data Validation Schemas (Pydantic Models)
 # -----------------------------------------------------------------------------------
 class MeasurementInput(BaseModel):
-<<<<<<< HEAD
     """
-    Validates incoming JSON telemetry sent from the ESP32.
-    If the ESP32 sends invalid data (e.g. heart rate > 300), FastAPI rejects it automatically.
+    Validates incoming JSON telemetry sent from the ESP32 or simulator on /api/v1/measurements.
     """
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     device_id: str = Field(default="esp32-01", min_length=1, max_length=64)
     heart_rate_bpm: int = Field(ge=0, le=300)
-    spo2_percent: float | None = Field(default=None, ge=0, le=100)
-    ir: int = Field(default=0, ge=0)
-    red: int = Field(default=0, ge=0)
-    ecg: list[int] = Field(default_factory=list)
-=======
-    """Legacy schema retained for the original /api/v1/measurements endpoint."""
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    device_id: str = Field(min_length=1, max_length=64)
-    heart_rate_bpm: int = Field(ge=0, le=300)
-    spo2_percent: float = Field(ge=0, le=100, allow_inf_nan=False)
+    spo2_percent: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    ir: int = Field(default=0, ge=0, le=4_294_967_295)
+    red: int = Field(default=0, ge=0, le=4_294_967_295)
+    ecg: list[int] = Field(default_factory=list, max_length=5000)
 
 
 class VitalPacketInput(BaseModel):
-    """Payload sent by the ESP32 sketch supplied in this conversation.
-
-    device_id is optional for compatibility with the original sketch, which
-    sends bpm/spo2/ir/red/ecg but does not include a device_id field.
     """
+    Payload sent by the ESP32/MAX30102 sketch on /api/vitals.
+    """
+
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     device_id: str = Field(default="esp32-001", min_length=1, max_length=64)
@@ -202,34 +168,24 @@ class VitalPacketInput(BaseModel):
         if any(not math.isfinite(value) for value in values):
             raise ValueError("ECG samples must be finite numbers")
         return values
->>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
 
 
 # -----------------------------------------------------------------------------------
 # 6. API Endpoints
 # -----------------------------------------------------------------------------------
-
 @app.get("/")
 def home():
-    """Public welcome route showing API security status."""
+    """Public welcome route showing API security status and docs."""
     return {
-<<<<<<< HEAD
         "message": "Smart Patient Monitor Backend is running securely",
         "https_enabled": True,
-        "auth_required": "X-API-Key header required on /api/v1/measurements"
-=======
-        "message": "Smart Patient Monitor Backend is running",
+        "auth_required": "X-API-Key header required on protected /api/* routes",
         "docs": "/docs",
         "esp32_endpoint": "POST /api/vitals",
->>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
     }
 
 
 @app.get("/health")
-<<<<<<< HEAD
-def health_check():
-    """Public health-check route (used by monitoring tools to check if backend is alive)."""
-=======
 def health_check(db: Session = Depends(get_db)):
     """Check both the API process and its database connection."""
     try:
@@ -243,15 +199,14 @@ def health_check(db: Session = Depends(get_db)):
     return {"status": "ok", "database": "ok"}
 
 
-# ---------------------------------------------------------------------
-# ESP32 endpoint: this is the endpoint the supplied firmware must call.
-# Example: POST http://LAPTOP_IP:8000/api/vitals
-# ---------------------------------------------------------------------
-@app.post("/api/vitals", status_code=201)
+@app.post("/api/vitals", status_code=201, dependencies=[Depends(verify_api_key)])
 def receive_vitals(
     packet: VitalPacketInput,
     db: Session = Depends(get_db),
 ):
+    """PROTECTED ENDPOINT: Saves ESP32/MAX30102 vital packets to SQLite and updates latest telemetry."""
+    global latest_measurement
+
     reading = VitalReading(
         device_id=packet.device_id,
         bpm=packet.bpm,
@@ -273,7 +228,16 @@ def receive_vitals(
             detail="The reading could not be saved to the database",
         ) from exc
 
->>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
+    latest_measurement = {
+        "device_id": reading.device_id,
+        "heart_rate_bpm": reading.bpm,
+        "spo2_percent": float(reading.spo2) if reading.spo2 is not None else None,
+        "ir": reading.ir,
+        "red": reading.red,
+        "ecg": reading.ecg_samples,
+        "server_timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
     return {
         "status": "received",
         "message": "Vital reading saved successfully",
@@ -290,50 +254,19 @@ def receive_vitals(
     }
 
 
-<<<<<<< HEAD
-@app.post("/api/v1/measurements", dependencies=[Depends(verify_api_key)])
-def receive_measurement(measurement: MeasurementInput, request: Request):
-    """
-    PROTECTED ENDPOINT: Receives authenticated vital signs from the ESP32.
-    Only runs if 'verify_api_key' passes.
-    """
-    global latest_measurement
-    client_ip = request.client.host if request.client else "unknown"
-
-    # Check for sleep/shutdown notification sent by the ESP32
-    if measurement.heart_rate_bpm == 0 and (measurement.spo2_percent == 0.0 or measurement.spo2_percent is None):
-        logger.info(
-            f"[PATIENT MONITOR] Device '{measurement.device_id}' (IP: {client_ip}) "
-            f"entered DEEP SLEEP (Sensors detached / idle)."
-        )
-    else:
-        logger.info(
-            f"[TELEMETRY] Verified data from device '{measurement.device_id}' "
-            f"(IP: {client_ip}) -> Heart Rate: {measurement.heart_rate_bpm} BPM | SpO2: {measurement.spo2_percent}%"
-        )
-
-    # Save measurement with server UTC timestamp
-    measurement_dict = measurement.model_dump()
-    latest_measurement = {
-        **measurement_dict,
-        "server_timestamp": datetime.now(timezone.utc).isoformat(),
-=======
-@app.get("/api/vitals")
+@app.get("/api/vitals", dependencies=[Depends(verify_api_key)])
 def list_vitals(
     device_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
+    """PROTECTED ENDPOINT: Lists stored vital readings from SQLite."""
     query = db.query(VitalReading)
 
     if device_id is not None:
         query = query.filter(VitalReading.device_id == device_id)
 
-    records = (
-        query.order_by(VitalReading.id.desc())
-        .limit(limit)
-        .all()
-    )
+    records = query.order_by(VitalReading.id.desc()).limit(limit).all()
 
     return {
         "count": len(records),
@@ -353,55 +286,82 @@ def list_vitals(
     }
 
 
-# ---------------------------------------------------------------------
-# Original API kept so the existing Website/tests do not break.
-# ---------------------------------------------------------------------
-@app.post("/api/v1/measurements")
+@app.post("/api/v1/measurements", dependencies=[Depends(verify_api_key)])
 def receive_measurement(
     measurement: MeasurementInput,
+    request: Request,
     db: Session = Depends(get_db),
 ):
-    record = Measurement(**measurement.model_dump())
+    """
+    PROTECTED ENDPOINT: Receives authenticated vital signs from the ESP32,
+    logs sleep/telemetry state, stores in SQLite, and updates latest_measurement.
+    """
+    global latest_measurement
+    client_ip = request.client.host if request.client else "unknown"
+
+    if measurement.heart_rate_bpm == 0 and (
+        measurement.spo2_percent == 0.0 or measurement.spo2_percent is None
+    ):
+        logger.info(
+            f"[PATIENT MONITOR] Device '{measurement.device_id}' (IP: {client_ip}) "
+            f"entered DEEP SLEEP (Sensors detached / idle)."
+        )
+    else:
+        logger.info(
+            f"[TELEMETRY] Verified data from device '{measurement.device_id}' "
+            f"(IP: {client_ip}) -> Heart Rate: {measurement.heart_rate_bpm} BPM | "
+            f"SpO2: {measurement.spo2_percent}%"
+        )
+
+    record = Measurement(
+        device_id=measurement.device_id,
+        heart_rate_bpm=measurement.heart_rate_bpm,
+        spo2_percent=(
+            measurement.spo2_percent if measurement.spo2_percent is not None else 0.0
+        ),
+    )
+
     try:
         db.add(record)
         db.commit()
         db.refresh(record)
     except SQLAlchemyError as exc:
         db.rollback()
-        logger.exception("Failed to save legacy measurement")
+        logger.exception("Failed to save measurement")
         raise HTTPException(
             status_code=503,
             detail="The measurement could not be saved to the database",
         ) from exc
 
+    measurement_dict = measurement.model_dump()
+    latest_measurement = {
+        **measurement_dict,
+        "server_timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
     return {
         "status": "received",
-        "message": "Measurement saved successfully",
+        "message": "Measurement received and authenticated successfully",
         "data": {
+            **measurement_dict,
             "id": record.id,
-            "device_id": record.device_id,
-            "heart_rate_bpm": record.heart_rate_bpm,
-            "spo2_percent": record.spo2_percent,
             "created_at": record.created_at,
         },
     }
 
 
-@app.get("/api/v1/measurements")
+@app.get("/api/v1/measurements", dependencies=[Depends(verify_api_key)])
 def list_measurements(
     device_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
 ):
+    """PROTECTED ENDPOINT: Lists stored measurements from SQLite."""
     query = db.query(Measurement)
     if device_id is not None:
         query = query.filter(Measurement.device_id == device_id)
 
-    records = (
-        query.order_by(Measurement.id.desc())
-        .limit(limit)
-        .all()
-    )
+    records = query.order_by(Measurement.id.desc()).limit(limit).all()
 
     return {
         "count": len(records),
@@ -415,14 +375,6 @@ def list_measurements(
             }
             for record in records
         ],
->>>>>>> f9e7bd5 (Update Smart Patient Monitor backend and ESP32 integration)
-    }
-
-    # Return confirmation back to the ESP32
-    return {
-        "status": "received",
-        "message": "Measurement received and authenticated successfully",
-        "data": measurement_dict,
     }
 
 
