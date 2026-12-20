@@ -13,12 +13,17 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+      - run: cp android/app/src/main/AndroidManifest.xml /tmp/AndroidManifest.xml
+      - run: rm -rf android
       - run: flutter create --platforms=android --org com.vitalpulse .
+      - run: cp /tmp/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+      - run: rm -f test/widget_test.dart
       - run: flutter pub get
+      - run: flutter test
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
